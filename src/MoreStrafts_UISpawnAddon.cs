@@ -4,8 +4,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
-using FishNet;
-using FishNet.Object;
+using System.Reflection;
 using Steamworks;
 using TMPro;
 using DG.Tweening;
@@ -23,38 +22,66 @@ namespace moreStrafts.UISpawnAddon
         {
             Log = Logger;
             var harmony = new Harmony("com.morestrafts.uispawn.addon");
-            harmony.PatchAll();
+            // Patch independently so an unrelated game update cannot abort the whole addon.
+            bool layout = TryPatch(harmony, typeof(UpdatePlayerListPatch));
+            if (layout)
+            {
+                TryPatch(harmony, typeof(PlayerListItemUpdatePatch));
+                TryPatch(harmony, typeof(ExpandTeamDropdownPatch));
+            }
+            TryPatch(harmony, typeof(SpawnPlayerOffsetPatch));
+            TryPatch(harmony, typeof(ResetOnLeavePatch));
+            TryPatch(harmony, typeof(PreviewInitialPositionPatch));
+            TryPatch(harmony, typeof(LobbyControllerStartPatch));
+            TryPatch(harmony, typeof(TabScreenScorePatch));
+            TryPatch(harmony, typeof(RoundManagerPatch));
+            TryPatch(harmony, typeof(VictoryMenuUIPatch));
 
-            // Remove moreStrafts' PlayerListItem.Update prefix — it fights our positioning for 5+ players
-            var updateMethod = AccessTools.Method(typeof(PlayerListItem), "Update");
-            if (updateMethod != null)
-                harmony.Unpatch(updateMethod, HarmonyPatchType.Prefix, "com.nitrogenia.morestrafts");
+            // Keep the dependency's player-list patch. Our postfix applies the
+            // grid after it runs. Replace RPC guards only if our guard is installed.
+            PatchPreviewRpc(harmony, typeof(DressAboubiEnsurePreviewsPatch),
+                "RpcLogic___DressAboubiObservers_2497120398");
+            PatchPreviewRpc(harmony, typeof(RunIntoLobbyEnsurePreviewsPatch),
+                "RpcLogic___RunIntoLobby_3316948804");
+            PatchPreviewRpc(harmony, typeof(MenuAnimationEnsurePreviewsPatch),
+                "RpcLogic___MenuAnimationObservers_1692629761");
 
-            // Remove moreStrafts' RemoveExtraPlayerItem prefix — it removes by index, we remove by ConnectionID
-            var removeExtraMethod = AccessTools.Method(typeof(LobbyController), "RemoveExtraPlayerItem");
-            if (removeExtraMethod != null)
-                harmony.Unpatch(removeExtraMethod, HarmonyPatchType.Prefix, "com.nitrogenia.morestrafts");
+            Logger.LogInfo("MoreStrafts UI and Spawn Fixes Addon: dictionary compatibility build initialized.");
+        }
 
-            // Remove moreStrafts' CreateClientPlayerItem prefix — we handle our own item creation for 5+
-            var createClientMethod = AccessTools.Method(typeof(LobbyController), "CreateClientPlayerItem");
-            if (createClientMethod != null)
-                harmony.Unpatch(createClientMethod, HarmonyPatchType.Prefix, "com.nitrogenia.morestrafts");
+        static bool TryPatch(Harmony harmony, Type patchType)
+        {
+            try
+            {
+                var methods = harmony.CreateClassProcessor(patchType).Patch();
+                if (methods == null || methods.Count == 0)
+                {
+                    Log.LogWarning("No target patched: " + patchType.Name);
+                    return false;
+                }
+                Log.LogInfo("Patched " + patchType.Name);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning("Could not patch " + patchType.Name + ": " + ex);
+                return false;
+            }
+        }
 
-            // Remove moreStrafts' RPC guards — they block cosmetics/animations for id >= previews.Length
-            // Our addon expands previews to 10, so these guards are unnecessary and cause missing players
-            var dressMethod = AccessTools.Method(typeof(ClientInstance), "RpcLogic___DressAboubiObservers_2497120398");
-            if (dressMethod != null)
-                harmony.Unpatch(dressMethod, HarmonyPatchType.Prefix, "com.nitrogenia.morestrafts");
-
-            var runIntoMethod = AccessTools.Method(typeof(ClientInstance), "RpcLogic___RunIntoLobby_3316948804");
-            if (runIntoMethod != null)
-                harmony.Unpatch(runIntoMethod, HarmonyPatchType.Prefix, "com.nitrogenia.morestrafts");
-
-            var menuAnimMethod = AccessTools.Method(typeof(ClientInstance), "RpcLogic___MenuAnimationObservers_1692629761");
-            if (menuAnimMethod != null)
-                harmony.Unpatch(menuAnimMethod, HarmonyPatchType.Prefix, "com.nitrogenia.morestrafts");
-
-            Logger.LogInfo("MoreStrafts UI and Spawn Fixes Addon v2.0.0 loaded!");
+        static void PatchPreviewRpc(Harmony harmony, Type patchType, string methodName)
+        {
+            if (!TryPatch(harmony, patchType)) return;
+            try
+            {
+                var method = AccessTools.Method(typeof(ClientInstance), methodName);
+                if (method != null)
+                    harmony.Unpatch(method, HarmonyPatchType.Prefix, "com.nitrogenia.morestrafts");
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning("Could not replace the old preview guard for " + methodName + ": " + ex);
+            }
         }
     }
 
@@ -63,37 +90,101 @@ namespace moreStrafts.UISpawnAddon
         static bool _previewsExpanded;
         static bool _pedestalsHidden;
         static bool _customLayoutActive;
-        static int _lastPreviewCount;
-        static HashSet<int> _laidOut = new HashSet<int>();
+        static bool _hadCustomLayout;
+        static readonly Dictionary<int, object> _lastPairs = new Dictionary<int, object>();
+        static readonly Dictionary<int, ItemStyle> _styles = new Dictionary<int, ItemStyle>();
+        static readonly Dictionary<int, Slot> _slots = new Dictionary<int, Slot>();
+        static readonly FieldInfo _pairsField = AccessTools.Field(typeof(LobbyController), "PlayerIdToListItem");
+        static Type _pairType;
+        static MemberInfo _mainMember, _tabMember;
+        static bool _loggedDictionary;
+        static bool _warnedPairs;
+        static bool _warnedPreviewRpc;
+        static LobbyController _layoutController;
+        static Transform _hostPosition, _tabHostPosition;
+        static int _layoutCount;
+        static readonly List<AboubiPreviewLobby> _clonedPreviews = new List<AboubiPreviewLobby>();
         static AboubiPreviewLobby[] _originalPreviews;
 
-        // 3D preview cached values (set once per game session, never reset)
+        // 3D preview geometry cached for the current lobby
         static bool _3dCached;
         static float _3dMinX, _3dMaxX, _3dBaseY, _3dBaseZ;
         static float _3dColSpacing;
-        static Vector3[] _originalPreviewPositions;
+        static Vector3[] _originalPreviewPositions, _originalPreviewScales;
 
         public static bool IsCustomLayoutActive() => _customLayoutActive;
 
-        /// <summary>
-        /// Returns actual player count from Steam + FishNet.
-        /// </summary>
+        // The current game creates/removes rows using ClientInstance.playerInstances.
         public static int PlayerCount()
         {
-            int count = 0;
-            try
+            return ClientInstance.playerInstances == null ? 0 : ClientInstance.playerInstances.Count;
+        }
+
+        static int[] ActiveIds()
+        {
+            return ClientInstance.playerInstances == null
+                ? new int[0]
+                : ClientInstance.playerInstances.Values.Where(p => p != null)
+                    .Select(p => p.PlayerId).Distinct().OrderBy(id => id).ToArray();
+        }
+
+        // PlayerListItems may expose fields or properties. Read the actual
+        // paired rows without modifying the game's dictionary.
+        static IDictionary GetPairs(LobbyController lc)
+        {
+            return lc == null || _pairsField == null ? null : _pairsField.GetValue(lc) as IDictionary;
+        }
+
+        static MemberInfo FindPairMember(Type type, string name)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            return (MemberInfo)type.GetField(name, flags) ?? type.GetProperty(name, flags);
+        }
+
+        static PlayerListItem ReadPairItem(object pair, bool tab)
+        {
+            if (pair == null) return null;
+            var type = pair.GetType();
+            if (_pairType != type)
             {
-                if (SteamLobby.Instance?.players != null)
-                    count = SteamLobby.Instance.players.Count;
-                var id = new CSteamID(SteamLobby.Instance.CurrentLobbyID);
-                if (id.IsValid())
-                {
-                    int n = SteamMatchmaking.GetNumLobbyMembers(id);
-                    if (n > count) count = n;
-                }
+                _pairType = type;
+                _mainMember = FindPairMember(type, "PlayerListItem");
+                _tabMember = FindPairMember(type, "PlayerListItemTab");
             }
-            catch { }
-            return count;
+            var member = tab ? _tabMember : _mainMember;
+            var field = member as FieldInfo;
+            if (field != null) return field.GetValue(pair) as PlayerListItem;
+            var property = member as PropertyInfo;
+            return property == null ? null : property.GetValue(pair, null) as PlayerListItem;
+        }
+
+        static List<PlayerListItem> ReadItems(IDictionary pairs, bool tab)
+        {
+            var items = new List<PlayerListItem>();
+            if (pairs != null)
+                foreach (DictionaryEntry entry in pairs)
+                {
+                    var item = ReadPairItem(entry.Value, tab);
+                    if (item != null) items.Add(item);
+                }
+            return items.OrderBy(item => item.PlayerIdNumber).ToList();
+        }
+
+        public static List<PlayerListItem> GetTabItems(LobbyController lc)
+        {
+            return ReadItems(GetPairs(lc), true);
+        }
+
+        static bool SamePairs(IDictionary pairs)
+        {
+            if (_lastPairs.Count != pairs.Count) return false;
+            foreach (DictionaryEntry entry in pairs)
+            {
+                object previous;
+                if (!(entry.Key is int) || !_lastPairs.TryGetValue((int)entry.Key, out previous)
+                    || !object.Equals(previous, entry.Value)) return false;
+            }
+            return true;
         }
 
         public static void GetLayout(int playerCount, out int row1, out int row2)
@@ -167,14 +258,93 @@ namespace moreStrafts.UISpawnAddon
             rt.anchoredPosition = pos;
         }
 
-        /// <summary>
-        /// Applies grid layout styling to a PlayerListItem once.
-        /// </summary>
+        sealed class ItemStyle
+        {
+            readonly PlayerListItem _item;
+            readonly List<Action> _restore = new List<Action>();
+            public ItemStyle(PlayerListItem item)
+            {
+                _item = item;
+                var scale = item.transform.localScale;
+                _restore.Add(() => { if (item != null) item.transform.localScale = scale; });
+                if (item.PlayerIcon != null) CaptureActive(item.PlayerIcon.gameObject);
+                CaptureText(item.PlayerNameText);
+                CaptureText(item.PlayerReadyText);
+                var t = Traverse.Create(item);
+                foreach (var name in new[] { "kickbutton", "banbutton", "mutebutton", "textmutebutton", "addButton" })
+                {
+                    var go = t.Field(name).GetValue<GameObject>();
+                    if (go != null) CaptureRect(go.transform);
+                }
+                CaptureActive(t.Field("cosmeticbutton").GetValue<GameObject>());
+                var dd = t.Field("teamIdDropdown").GetValue<TMP_Dropdown>();
+                if (dd != null)
+                {
+                    CaptureRect(dd.transform);
+                    var options = new List<TMP_Dropdown.OptionData>(dd.options);
+                    _restore.Add(() =>
+                    {
+                        if (dd == null) return;
+                        var selected = dd.value;
+                        dd.ClearOptions();
+                        int configured = SteamLobby.Instance != null ? SteamLobby.Instance.maxPlayers : 4;
+                        int limit = Math.Max(options.Count, Math.Max(4, configured));
+                        dd.AddOptions(Enumerable.Range(1, limit).Select(n => n.ToString()).ToList());
+                        if (_item != null && ScoreManager.Instance != null)
+                            selected = ScoreManager.Instance.GetTeamId(_item.PlayerIdNumber);
+                        dd.SetValueWithoutNotify(Mathf.Clamp(selected, 0, limit - 1));
+                        dd.RefreshShownValue();
+                    });
+                }
+            }
+            void CaptureActive(GameObject go)
+            {
+                if (go == null) return;
+                var active = go.activeSelf;
+                _restore.Add(() => { if (go != null) go.SetActive(active); });
+            }
+            void CaptureText(TMP_Text t)
+            {
+                if (t == null) return;
+                CaptureRect(t.transform);
+                var size = t.fontSize;
+                var alignment = t.alignment;
+                _restore.Add(() => { if (t != null) { t.fontSize = size; t.alignment = alignment; } });
+            }
+            void CaptureRect(Transform t)
+            {
+                var rt = t as RectTransform;
+                if (rt == null) return;
+                var min = rt.anchorMin;
+                var max = rt.anchorMax;
+                var pivot = rt.pivot;
+                var pos = rt.anchoredPosition;
+                var size = rt.sizeDelta;
+                _restore.Add(() =>
+                {
+                    if (rt == null) return;
+                    rt.anchorMin = min; rt.anchorMax = max; rt.pivot = pivot;
+                    rt.anchoredPosition = pos; rt.sizeDelta = size;
+                });
+            }
+            public void Restore()
+            {
+                if (_item == null) return;
+                foreach (var action in _restore) action();
+            }
+        }
+
+        sealed class Slot
+        {
+            public int Index;
+            public bool Tab;
+        }
+
         public static void ApplyItemLayout(PlayerListItem item, int playerCount)
         {
+            if (item == null || playerCount <= 4) return;
             int id = item.GetInstanceID();
-            if (_laidOut.Contains(id)) return;
-            _laidOut.Add(id);
+            if (!_styles.ContainsKey(id)) _styles[id] = new ItemStyle(item);
 
             GetLayout(playerCount, out int _, out int r2);
             float itemScale = r2 == 0 ? 0.7f : 0.55f;
@@ -207,10 +377,11 @@ namespace moreStrafts.UISpawnAddon
                 // Update dropdown options to simple numbers (fixes "Team 1" → "1")
                 dd.ClearOptions();
                 var opts = new List<string>();
-                for (int i = 1; i <= playerCount; i++) opts.Add(i.ToString());
+                int maxPlayers = SteamLobby.Instance != null ? SteamLobby.Instance.maxPlayers : playerCount;
+                for (int i = 1; i <= Math.Max(4, Math.Max(maxPlayers, playerCount)); i++) opts.Add(i.ToString());
                 dd.AddOptions(opts);
-                int teamId = ScoreManager.Instance.GetTeamId(item.PlayerIdNumber);
-                if (teamId >= 0 && teamId < opts.Count) dd.value = teamId;
+                int teamId = ScoreManager.Instance != null ? ScoreManager.Instance.GetTeamId(item.PlayerIdNumber) : dd.value;
+                if (teamId >= 0 && teamId < opts.Count) dd.SetValueWithoutNotify(teamId);
                 dd.RefreshShownValue();
             }
 
@@ -239,18 +410,21 @@ namespace moreStrafts.UISpawnAddon
             var previews = lc.previews;
             if (previews == null || previews.Length == 0) return;
 
-            AboubiPreviewLobby template = null;
+            AboubiPreviewLobby template = previews.FirstOrDefault(p => p != null);
+            if (template == null) return;
 
             if (!_3dCached)
             {
                 _3dMinX = float.MaxValue; _3dMaxX = float.MinValue;
                 _originalPreviewPositions = new Vector3[previews.Length];
+                _originalPreviewScales = new Vector3[previews.Length];
                 for (int i = 0; i < previews.Length; i++)
                 {
                     if (previews[i] != null)
                     {
                         var p = previews[i].transform.position;
                         _originalPreviewPositions[i] = p;
+                        _originalPreviewScales[i] = previews[i].transform.localScale;
                         if (p.x < _3dMinX) _3dMinX = p.x;
                         if (p.x > _3dMaxX) _3dMaxX = p.x;
                         _3dBaseY = p.y;
@@ -261,15 +435,11 @@ namespace moreStrafts.UISpawnAddon
                 _3dCached = true;
             }
 
-            for (int i = 0; i < previews.Length; i++)
-                if (previews[i] != null && template == null) template = previews[i];
-            if (template == null) return;
-
             // Save original array so Reset() can restore it
             _originalPreviews = (AboubiPreviewLobby[])previews.Clone();
 
-            var expanded = new AboubiPreviewLobby[10];
-            for (int i = 0; i < 10; i++)
+            var expanded = new AboubiPreviewLobby[Math.Max(10, previews.Length)];
+            for (int i = 0; i < expanded.Length; i++)
             {
                 if (i < previews.Length && previews[i] != null)
                     expanded[i] = previews[i];
@@ -278,6 +448,8 @@ namespace moreStrafts.UISpawnAddon
                     var go = UnityEngine.Object.Instantiate(template.gameObject, template.transform.parent);
                     go.name = $"LobbyPreview_P{i}";
                     expanded[i] = go.GetComponent<AboubiPreviewLobby>();
+                    if (expanded[i] == null) { UnityEngine.Object.Destroy(go); continue; }
+                    _clonedPreviews.Add(expanded[i]);
                     if (expanded[i].previewObject != null)
                         expanded[i].previewObject.SetActive(false);
                 }
@@ -292,20 +464,9 @@ namespace moreStrafts.UISpawnAddon
         /// </summary>
         public static void RepositionPreviews(LobbyController lc, int pc)
         {
-            if (lc == null || lc.previews == null) return;
+            if (lc == null || lc.previews == null || !_3dCached) return;
 
-            // Get sorted list of active player IDs
-            var activeIds = new List<int>();
-            var mgr = SteamLobby.Instance;
-            if (mgr?.players != null)
-            {
-                foreach (var player in mgr.players)
-                {
-                    var ci = player.GetComponent<ClientInstance>();
-                    if (ci != null) activeIds.Add(ci.PlayerId);
-                }
-            }
-            activeIds.Sort();
+            var activeIds = ActiveIds();
 
             GetLayout(pc, out int _, out int r2);
             float previewScale = r2 == 0 ? 0.5f : 0.35f;
@@ -320,7 +481,7 @@ namespace moreStrafts.UISpawnAddon
             }
 
             // Position active players' previews at compacted grid slots
-            for (int slot = 0; slot < activeIds.Count; slot++)
+            for (int slot = 0; slot < activeIds.Length; slot++)
             {
                 int playerId = activeIds[slot];
                 if (playerId < 0 || playerId >= lc.previews.Length) continue;
@@ -335,7 +496,6 @@ namespace moreStrafts.UISpawnAddon
                     preview.previewObject.SetActive(true);
             }
 
-            _lastPreviewCount = pc;
         }
 
         public static void HidePedestals()
@@ -388,417 +548,240 @@ namespace moreStrafts.UISpawnAddon
             catch { }
         }
 
-        /// <summary>
-        /// Removes items for disconnected players, then repositions all remaining items.
-        /// Called from RemovePlayerItem and RemoveExtraPlayerItem patches.
-        /// </summary>
-        public static void CleanupAndRelayout(LobbyController lc)
+        // A single call after vanilla UpdatePlayerList handles both joins and
+        // leaves. UpdatePlayerList runs every frame, so expensive work happens
+        // only when the dictionary's contents change.
+        public static void Synchronize(LobbyController lc)
         {
-            var items = Traverse.Create(lc).Field("PlayerListItems").GetValue<List<PlayerListItem>>();
-            var tabItems = Traverse.Create(lc).Field("PlayerListItemsTab").GetValue<List<PlayerListItem>>();
-            var mgr = Traverse.Create(lc).Field("manager").GetValue<SteamLobby>();
-            if (items == null || mgr?.players == null) return;
-
-            // Remove disconnected items by ConnectionID
-            RemoveDisconnected(items, mgr.players);
-            if (tabItems != null) RemoveDisconnected(tabItems, mgr.players);
-
-            // Use FishNet player count directly — Steam lobby count may lag on disconnects
-            int pc = mgr.players.Count;
-
-            // If dropped to <=4, revert to vanilla
-            if (pc <= 4)
+            var pairs = GetPairs(lc);
+            if (pairs == null) return;
+            if (!_loggedDictionary)
             {
-                RevertToVanilla(lc);
+                UISpawnAddonPlugin.Log.LogInfo("Using LobbyController.PlayerIdToListItem for lobby and tab rows.");
+                _loggedDictionary = true;
+            }
+            if (_layoutController == lc && SamePairs(pairs)) return;
+
+            var items = ReadItems(pairs, false);
+            var tabItems = ReadItems(pairs, true);
+            // Do not suppress or remove any vanilla objects when the game API
+            // returns an unexpected row format.
+            if (items.Count != pairs.Count || tabItems.Count != pairs.Count)
+            {
+                if (!_warnedPairs)
+                {
+                    _warnedPairs = true;
+                    UISpawnAddonPlugin.Log.LogWarning("Unable to read one or more PlayerListItem / PlayerListItemTab pairs.");
+                }
                 return;
             }
 
-            // Relayout remaining items with compacted sequential indices
-            _laidOut.Clear();
-            RelayoutItems(items, lc.clientPosition, pc);
-            if (tabItems != null) RelayoutItems(tabItems, lc.tabclientPosition, pc);
+            int pc = pairs.Count;
+            _layoutCount = pc;
+            _layoutController = lc;
+            _hostPosition = Traverse.Create(lc).Field("hostPosition").GetValue<Transform>();
+            _tabHostPosition = Traverse.Create(lc).Field("tabhostPosition").GetValue<Transform>();
+            _customLayoutActive = pc > 4;
 
-            // Update previews for new count
-            RepositionPreviews(lc, pc);
+            var active = new HashSet<int>(items.Concat(tabItems).Select(i => i.GetInstanceID()));
+            foreach (var id in _styles.Keys.ToArray())
+                if (!active.Contains(id)) _styles.Remove(id);
+
+            if (!_customLayoutActive)
+                RestoreStyles();
+
+            _slots.Clear();
+            SetSlots(items, false, pc);
+            SetSlots(tabItems, true, pc);
+
+            if (_customLayoutActive)
+            {
+                _hadCustomLayout = true;
+                EnsurePreviewsExpanded(lc);
+                RepositionPreviews(lc, pc);
+                HidePedestals();
+            }
+            else if (_hadCustomLayout)
+            {
+                RestoreSmallLobbyPreviews(lc);
+                if (_pedestalsHidden) ShowPedestals();
+            }
+
+            _lastPairs.Clear();
+            foreach (DictionaryEntry entry in pairs)
+                if (entry.Key is int) _lastPairs[(int)entry.Key] = entry.Value;
+            UISpawnAddonPlugin.Log.LogInfo("Synchronized " + pc + " player pairs (" +
+                (_customLayoutActive ? "custom grid" : "standard slots") + ").");
         }
 
-        static void RemoveDisconnected(List<PlayerListItem> items, List<NetworkObject> players)
+        static void SetSlots(List<PlayerListItem> items, bool tab, int pc)
         {
-            for (int i = items.Count - 1; i >= 0; i--)
+            for (int i = 0; i < items.Count; i++)
             {
                 var item = items[i];
-                if (item == null || !players.Any(p =>
-                {
-                    var ci = p.GetComponent<ClientInstance>();
-                    return ci != null && ci.ConnectionID == item.ConnectionID;
-                }))
-                {
-                    if (item != null) UnityEngine.Object.Destroy(item.gameObject);
-                    items.RemoveAt(i);
-                }
+                _slots[item.GetInstanceID()] = new Slot { Index = i, Tab = tab };
+                if (_customLayoutActive) ApplyItemLayout(item, pc);
+                PlaceItem(item);
             }
         }
 
-        /// <summary>
-        /// Sorts items by PlayerIdNumber and positions them in compacted grid slots.
-        /// </summary>
-        static void RelayoutItems(List<PlayerListItem> items, Transform[] positions, int pc)
+        // Run after the dependency/vanilla Update, so it cannot undo the grid.
+        public static void PlaceItem(PlayerListItem item)
         {
-            var sorted = items.Where(i => i != null).OrderBy(i => i.PlayerIdNumber).ToList();
-            for (int i = 0; i < sorted.Count; i++)
+            if (item == null || _layoutController == null) return;
+            Slot slot;
+            if (!_slots.TryGetValue(item.GetInstanceID(), out slot)) return;
+            var positions = slot.Tab ? _layoutController.tabclientPosition : _layoutController.clientPosition;
+            if (_customLayoutActive)
             {
-                ApplyItemLayout(sorted[i], pc);
-                sorted[i].transform.position = GetUIPosition(positions, i, pc);
+                if (positions != null && positions.Length > 0 && positions.All(p => p != null))
+                    item.transform.position = GetUIPosition(positions, slot.Index, _layoutCount);
+                return;
+            }
+
+            // Compact remaining rows into the ordinary host/client slots.
+            // This also handles a small lobby containing non-contiguous IDs.
+            var host = slot.Tab ? _tabHostPosition : _hostPosition;
+            if (slot.Index == 0 && host != null)
+                item.transform.position = host.position;
+            else if (positions != null && positions.Length > 0)
+            {
+                var pos = positions[Mathf.Clamp(slot.Index - 1, 0, positions.Length - 1)];
+                if (pos != null) item.transform.position = pos.position;
             }
         }
 
-        /// <summary>
-        /// Full relayout of all items + previews. Called after join events.
-        /// </summary>
-        public static void FullRelayout(LobbyController lc)
+        static void RestoreStyles()
         {
-            int pc = PlayerCount();
-            if (pc <= 4) return;
-            _customLayoutActive = true;
-
-            var items = Traverse.Create(lc).Field("PlayerListItems").GetValue<List<PlayerListItem>>();
-            var tabItems = Traverse.Create(lc).Field("PlayerListItemsTab").GetValue<List<PlayerListItem>>();
-
-            _laidOut.Clear();
-            if (items != null) RelayoutItems(items, lc.clientPosition, pc);
-            if (tabItems != null) RelayoutItems(tabItems, lc.tabclientPosition, pc);
-
-            EnsurePreviewsExpanded(lc);
-            RepositionPreviews(lc, pc);
-            HidePedestals();
+            foreach (var style in _styles.Values) style.Restore();
+            _styles.Clear();
         }
 
-        public static void RevertToVanilla(LobbyController lc)
+        // Keep the expanded array for sparse player IDs until leaving the lobby.
+        static void RestoreSmallLobbyPreviews(LobbyController lc)
         {
-            var items = Traverse.Create(lc).Field("PlayerListItems").GetValue<List<PlayerListItem>>();
-            var tabItems = Traverse.Create(lc).Field("PlayerListItemsTab").GetValue<List<PlayerListItem>>();
+            if (!_3dCached || lc == null || lc.previews == null) return;
+            var ids = ActiveIds();
+            var vanillaSlots = Enumerable.Range(0, _originalPreviews.Length)
+                .Where(i => _originalPreviews[i] != null).ToArray();
 
-            if (items != null)
+            foreach (var preview in lc.previews)
             {
-                foreach (var item in items)
-                    if (item != null) UnityEngine.Object.Destroy(item.gameObject);
-                items.Clear();
+                if (preview == null) continue;
+                preview.transform.DOKill();
+                if (preview.previewObject != null) preview.previewObject.SetActive(false);
             }
-            if (tabItems != null)
+            for (int slot = 0; slot < ids.Length && slot < vanillaSlots.Length; slot++)
             {
-                foreach (var item in tabItems)
-                    if (item != null) UnityEngine.Object.Destroy(item.gameObject);
-                tabItems.Clear();
+                int id = ids[slot];
+                if (id < 0 || id >= lc.previews.Length || lc.previews[id] == null) continue;
+                var preview = lc.previews[id];
+                int vanilla = vanillaSlots[slot];
+                preview.transform.position = _originalPreviewPositions[vanilla];
+                preview.transform.localScale = _originalPreviewScales[vanilla];
+                Traverse.Create(preview).Field("initialPosition").SetValue(preview.transform.position);
+                if (preview.previewObject != null) preview.previewObject.SetActive(true);
             }
+        }
 
-            lc.PlayerItemCreated = false;
-            _customLayoutActive = false;
-            _laidOut.Clear();
-            _lastPreviewCount = 0;
-
-            // Restore previews using active player IDs (handles non-contiguous IDs like 0,1,3,4)
-            if (_3dCached && lc.previews != null)
+        public static bool EnsurePreviewForRpc(int id)
+        {
+            var lc = LobbyController.Instance;
+            if (lc == null || id < 0) return false;
+            try { EnsurePreviewsExpanded(lc); }
+            catch (Exception ex)
             {
-                var activeIds = new List<int>();
-                var mgr = SteamLobby.Instance;
-                if (mgr?.players != null)
+                if (!_warnedPreviewRpc)
                 {
-                    foreach (var player in mgr.players)
-                    {
-                        var ci = player.GetComponent<ClientInstance>();
-                        if (ci != null) activeIds.Add(ci.PlayerId);
-                    }
-                }
-                activeIds.Sort();
-
-                // Deactivate all first
-                for (int i = 0; i < lc.previews.Length; i++)
-                {
-                    if (lc.previews[i] == null) continue;
-                    lc.previews[i].transform.DOKill();
-                    if (lc.previews[i].previewObject != null)
-                        lc.previews[i].previewObject.SetActive(false);
-                }
-
-                // Position active players' previews at their original vanilla positions
-                for (int slot = 0; slot < activeIds.Count && slot < 4; slot++)
-                {
-                    int playerId = activeIds[slot];
-                    if (playerId < 0 || playerId >= lc.previews.Length) continue;
-                    var preview = lc.previews[playerId];
-                    if (preview == null) continue;
-
-                    // Use exact original position for this preview's slot
-                    Vector3 pos;
-                    if (_originalPreviewPositions != null && playerId < _originalPreviewPositions.Length)
-                        pos = _originalPreviewPositions[playerId];
-                    else
-                    {
-                        float t = activeIds.Count <= 1 ? 0.5f : slot / (float)(activeIds.Count - 1);
-                        float x = Mathf.Lerp(_3dMinX, _3dMaxX, t);
-                        pos = new Vector3(x, _3dBaseY, _3dBaseZ);
-                    }
-                    preview.transform.position = pos;
-                    preview.transform.localScale = Vector3.one;
-                    Traverse.Create(preview).Field("initialPosition").SetValue(pos);
-                    if (preview.previewObject != null)
-                        preview.previewObject.SetActive(true);
+                    _warnedPreviewRpc = true;
+                    UISpawnAddonPlugin.Log.LogWarning("Preview RPC expansion failed: " + ex);
                 }
             }
-
-            ShowPedestals();
-
-            // Force immediate item recreation instead of waiting for next UpdatePlayerList
-            var updateMethod = AccessTools.Method(typeof(LobbyController), "UpdatePlayerList");
-            if (updateMethod != null) updateMethod.Invoke(lc, null);
+            return lc.previews != null && id < lc.previews.Length && lc.previews[id] != null;
         }
 
         public static void Reset()
         {
+            RestoreStyles();
+            _lastPairs.Clear();
+            _slots.Clear();
+            _layoutController = null;
+            _layoutCount = 0;
+            _customLayoutActive = false;
+            _hadCustomLayout = false;
+
             var lc = LobbyController.Instance;
-            if (lc != null)
+            // Do not destroy player list items or clear the game's dictionaries.
+            // The new UpdatePlayerList owns their entire lifecycle.
+            foreach (var clone in _clonedPreviews)
+                if (clone != null) UnityEngine.Object.Destroy(clone.gameObject);
+            _clonedPreviews.Clear();
+
+            if (lc != null && _originalPreviews != null)
             {
-                // Destroy all player list items
-                var items = Traverse.Create(lc).Field("PlayerListItems").GetValue<List<PlayerListItem>>();
-                var tabItems = Traverse.Create(lc).Field("PlayerListItemsTab").GetValue<List<PlayerListItem>>();
-                if (items != null)
+                lc.previews = _originalPreviews;
+                for (int i = 0; i < lc.previews.Length; i++)
                 {
-                    foreach (var item in items)
-                        if (item != null) UnityEngine.Object.Destroy(item.gameObject);
-                    items.Clear();
+                    var preview = lc.previews[i];
+                    if (preview == null) continue;
+                    preview.transform.DOKill();
+                    preview.transform.position = _originalPreviewPositions[i];
+                    preview.transform.localScale = _originalPreviewScales[i];
+                    Traverse.Create(preview).Field("initialPosition").SetValue(preview.transform.position);
+                    if (preview.previewObject != null) preview.previewObject.SetActive(false);
                 }
-                if (tabItems != null)
-                {
-                    foreach (var item in tabItems)
-                        if (item != null) UnityEngine.Object.Destroy(item.gameObject);
-                    tabItems.Clear();
-                }
-                lc.PlayerItemCreated = false;
-
-                // Destroy cloned preview objects and restore original array
-                if (_originalPreviews != null && lc.previews != null)
-                {
-                    for (int i = _originalPreviews.Length; i < lc.previews.Length; i++)
-                        if (lc.previews[i] != null) UnityEngine.Object.Destroy(lc.previews[i].gameObject);
-                    lc.previews = _originalPreviews;
-                }
-
-                // Reset ALL preview transforms to exact vanilla positions
-                if (lc.previews != null)
-                {
-                    for (int i = 0; i < lc.previews.Length; i++)
-                    {
-                        if (lc.previews[i] == null) continue;
-                        lc.previews[i].transform.DOKill();
-                        lc.previews[i].transform.localScale = Vector3.one;
-                        if (_originalPreviewPositions != null && i < _originalPreviewPositions.Length)
-                        {
-                            var pos = _originalPreviewPositions[i];
-                            lc.previews[i].transform.position = pos;
-                            Traverse.Create(lc.previews[i]).Field("initialPosition").SetValue(pos);
-                        }
-                        if (lc.previews[i].previewObject != null)
-                            lc.previews[i].previewObject.SetActive(false);
-                    }
-                }
-
-                ShowPedestals();
             }
-
+            if (_pedestalsHidden) ShowPedestals();
             _originalPreviews = null;
+            _originalPreviewPositions = null;
+            _originalPreviewScales = null;
             _previewsExpanded = false;
             _pedestalsHidden = false;
-            _customLayoutActive = false;
-            _lastPreviewCount = 0;
-            _laidOut.Clear();
+            _3dCached = false;
         }
     }
 
-    // ===== EARLY PREVIEW EXPANSION (before RPCs fire) =====
+    // ===== NEW LOBBY LIST LIFECYCLE =====
     [HarmonyPatch(typeof(LobbyController), "UpdatePlayerList")]
     static class UpdatePlayerListPatch
     {
+        static bool _warned;
+
         static void Prefix(LobbyController __instance)
         {
-            int pc = GridLayout.PlayerCount();
-            if (pc > 4)
-                GridLayout.EnsurePreviewsExpanded(__instance);
-            else if (GridLayout.IsCustomLayoutActive())
-                GridLayout.Reset(); // Clean up stale state from previous >4 session
-        }
-    }
-
-    // ===== CREATE HOST PLAYER ITEM =====
-    [HarmonyPatch(typeof(LobbyController), "CreateHostPlayerItem")]
-    static class CreateHostPlayerItemPatch
-    {
-        static bool Prefix(LobbyController __instance)
-        {
-            if (GridLayout.PlayerCount() <= 4) return true;
-
-            var items = Traverse.Create(__instance).Field("PlayerListItems").GetValue<List<PlayerListItem>>();
-            var tabItems = Traverse.Create(__instance).Field("PlayerListItemsTab").GetValue<List<PlayerListItem>>();
-            var mgr = Traverse.Create(__instance).Field("manager").GetValue<SteamLobby>();
-            var tabScreen = Traverse.Create(__instance).Field("tabScreen").GetValue<Transform>();
-            int pc = GridLayout.PlayerCount();
-
-            foreach (var player in mgr.players)
+            try
             {
-                var ci = player.GetComponent<ClientInstance>();
-                if (ci == null) continue;
-
-                var go = UnityEngine.Object.Instantiate(__instance.PlayerListItemPrefab);
-                var comp = go.GetComponent<PlayerListItem>();
-                comp.PlayerName = ci.PlayerName;
-                comp.ConnectionID = ci.ConnectionID;
-                comp.PlayerIdNumber = ci.PlayerId;
-                comp.PlayerSteamID = ci.PlayerSteamID;
-                comp.Ready = ci.Ready;
-                comp.SetPlayerValues();
-                go.transform.SetParent(__instance.PlayerListViewContent.transform);
-                go.transform.localScale = Vector3.one;
-                items.Add(comp);
-
-                var go2 = UnityEngine.Object.Instantiate(__instance.PlayerListItemPrefab);
-                var comp2 = go2.GetComponent<PlayerListItem>();
-                comp2.PlayerName = ci.PlayerName;
-                comp2.ConnectionID = ci.ConnectionID;
-                comp2.PlayerIdNumber = ci.PlayerId;
-                comp2.PlayerSteamID = ci.PlayerSteamID;
-                comp2.Ready = ci.Ready;
-                comp2.SetPlayerValues();
-                go2.transform.SetParent(tabScreen);
-                go2.transform.localScale = Vector3.one;
-                tabItems.Add(comp2);
+                if (GridLayout.PlayerCount() > 4)
+                    GridLayout.EnsurePreviewsExpanded(__instance);
             }
-
-            __instance.PlayerItemCreated = true;
-            GridLayout.FullRelayout(__instance);
-
-            return false;
-        }
-    }
-
-    // ===== CREATE CLIENT PLAYER ITEM (new player joins) =====
-    [HarmonyPatch(typeof(LobbyController), "CreateClientPlayerItem")]
-    static class CreateClientPlayerItemPatch
-    {
-        static bool Prefix(LobbyController __instance)
-        {
-            if (GridLayout.PlayerCount() <= 4) return true;
-
-            var items = Traverse.Create(__instance).Field("PlayerListItems").GetValue<List<PlayerListItem>>();
-            var tabItems = Traverse.Create(__instance).Field("PlayerListItemsTab").GetValue<List<PlayerListItem>>();
-            var mgr = Traverse.Create(__instance).Field("manager").GetValue<SteamLobby>();
-            var tabScreen = Traverse.Create(__instance).Field("tabScreen").GetValue<Transform>();
-
-            foreach (var player in mgr.players)
+            catch (Exception ex)
             {
-                var ci = player.GetComponent<ClientInstance>();
-                if (ci == null) continue;
-
-                if (!items.Any(b => b.ConnectionID == player.Owner.ClientId))
-                {
-                    var go = UnityEngine.Object.Instantiate(__instance.PlayerListItemPrefab);
-                    var comp = go.GetComponent<PlayerListItem>();
-                    comp.PlayerName = ci.PlayerName;
-                    comp.ConnectionID = ci.ConnectionID;
-                    comp.PlayerIdNumber = ci.PlayerId;
-                    comp.PlayerSteamID = ci.PlayerSteamID;
-                    comp.Ready = ci.Ready;
-                    comp.SetPlayerValues();
-                    go.transform.SetParent(__instance.PlayerListViewContent.transform);
-                    go.transform.localScale = Vector3.one;
-                    items.Add(comp);
-                }
-
-                if (!tabItems.Any(b => b.ConnectionID == player.Owner.ClientId))
-                {
-                    var go = UnityEngine.Object.Instantiate(__instance.PlayerListItemPrefab);
-                    var comp = go.GetComponent<PlayerListItem>();
-                    comp.PlayerName = ci.PlayerName;
-                    comp.ConnectionID = ci.ConnectionID;
-                    comp.PlayerIdNumber = ci.PlayerId;
-                    comp.PlayerSteamID = ci.PlayerSteamID;
-                    comp.Ready = ci.Ready;
-                    comp.SetPlayerValues();
-                    go.transform.SetParent(tabScreen);
-                    go.transform.localScale = Vector3.one;
-                    tabItems.Add(comp);
-                }
+                if (_warned) return;
+                _warned = true;
+                UISpawnAddonPlugin.Log.LogWarning("Preview expansion failed: " + ex);
             }
-
-            GridLayout.FullRelayout(__instance);
-
-            return false;
         }
-    }
 
-    // ===== REMOVE PLAYER ITEM (player leave) =====
-    [HarmonyPatch(typeof(LobbyController), "RemovePlayerItem")]
-    static class RemovePlayerItemPatch
-    {
-        static bool Prefix(LobbyController __instance)
+        [HarmonyPriority(Priority.Last)]
+        static void Postfix(LobbyController __instance)
         {
-            // If we never entered custom layout, let vanilla handle it
-            if (!GridLayout.IsCustomLayoutActive()) return true;
-            // Always go through our cleanup — handles both >4 relayout and <=4 revert
-            GridLayout.CleanupAndRelayout(__instance);
-            return false;
+            try { GridLayout.Synchronize(__instance); }
+            catch (Exception ex)
+            {
+                if (_warned) return;
+                _warned = true;
+                UISpawnAddonPlugin.Log.LogWarning("Lobby grid synchronization failed: " + ex);
+            }
         }
     }
 
-    // ===== REMOVE EXTRA PLAYER ITEMS =====
-    [HarmonyPatch(typeof(LobbyController), "RemoveExtraPlayerItem")]
-    static class RemoveExtraPlayerItemPatch
-    {
-        static bool Prefix(LobbyController __instance)
-        {
-            if (!GridLayout.IsCustomLayoutActive()) return true;
-            GridLayout.CleanupAndRelayout(__instance);
-            return false;
-        }
-    }
-
-    // ===== PLAYER LIST ITEM UPDATE =====
-    // We unpatched moreStrafts' Update, so we handle cosmetic button + dropdown for ALL counts.
     [HarmonyPatch(typeof(PlayerListItem), "Update")]
     static class PlayerListItemUpdatePatch
     {
-        static bool Prefix(PlayerListItem __instance)
+        [HarmonyPriority(Priority.Last)]
+        static void Postfix(PlayerListItem __instance)
         {
-            var t = Traverse.Create(__instance);
-
-            // Cosmetic button visibility (moreStrafts handled this before we unpatched it)
-            var cosmeticButton = t.Field("cosmeticbutton").GetValue<GameObject>();
-            var pauseManager = t.Field("pauseManager").GetValue<PauseManager>();
-            if (cosmeticButton != null && pauseManager != null)
-                cosmeticButton.transform.localScale = pauseManager.inMainMenu ? Vector3.one : Vector3.zero;
-
-            // Team dropdown visibility + interactability
-            var gameManager = t.Field("gameManager").GetValue<GameManager>();
-            var teamIdDropdown = t.Field("teamIdDropdown").GetValue<TMP_Dropdown>();
-            if (gameManager != null && teamIdDropdown != null)
-            {
-                bool playingTeams = Traverse.Create(gameManager).Field("playingTeams").GetValue<bool>();
-                teamIdDropdown.gameObject.SetActive(playingTeams);
-
-                bool isTabScreen = __instance.transform.parent.gameObject.name == "-- TAB SCREEN --";
-                if (InstanceFinder.NetworkManager.IsServer)
-                    teamIdDropdown.interactable = !isTabScreen;
-                else
-                {
-                    var localSteamId = t.Field("localSteamId").GetValue<ulong>();
-                    if (localSteamId == __instance.PlayerSteamID)
-                        teamIdDropdown.interactable = !isTabScreen;
-                }
-            }
-
-            // <=4 and not in custom layout: let vanilla handle positioning
-            if (GridLayout.PlayerCount() <= 4 && !GridLayout.IsCustomLayoutActive()) return true;
-
-            // >4: skip vanilla (crashes on clientPosition[PlayerId-1])
-            return false;
+            GridLayout.PlaceItem(__instance);
         }
     }
 
@@ -819,10 +802,12 @@ namespace moreStrafts.UISpawnAddon
     [HarmonyPatch(typeof(PlayerListItem), "Start")]
     static class ExpandTeamDropdownPatch
     {
+        [HarmonyPriority(Priority.Last)]
         static void Postfix(PlayerListItem __instance)
         {
             int pc = GridLayout.PlayerCount();
-            int optionCount = Math.Max(pc, 4);
+            int configured = SteamLobby.Instance != null ? SteamLobby.Instance.maxPlayers : pc;
+            int optionCount = Math.Max(4, Math.Max(pc, configured));
 
             // Always set plain numbers ("1", "2", ...) instead of vanilla "Team 1", "Team 2"
             var dd = Traverse.Create(__instance).Field("teamIdDropdown").GetValue<TMP_Dropdown>();
@@ -832,14 +817,15 @@ namespace moreStrafts.UISpawnAddon
                 var opts = new List<string>();
                 for (int i = 1; i <= optionCount; i++) opts.Add(i.ToString());
                 dd.AddOptions(opts);
-                int teamId = ScoreManager.Instance.GetTeamId(__instance.PlayerIdNumber);
-                if (teamId >= 0 && teamId < opts.Count) dd.value = teamId;
+                int teamId = ScoreManager.Instance != null ? ScoreManager.Instance.GetTeamId(__instance.PlayerIdNumber) : dd.value;
+                if (teamId >= 0 && teamId < opts.Count) dd.SetValueWithoutNotify(teamId);
                 dd.RefreshShownValue();
             }
 
             // Only apply grid layout styling for >4
             if (pc > 4)
                 GridLayout.ApplyItemLayout(__instance, pc);
+            GridLayout.PlaceItem(__instance);
         }
     }
 
@@ -850,6 +836,7 @@ namespace moreStrafts.UISpawnAddon
         static void Prefix()
         {
             GridLayout.Reset();
+            TabScreenScorePatch.Reset();
         }
     }
 
@@ -865,35 +852,31 @@ namespace moreStrafts.UISpawnAddon
 
     // ===== ENSURE PREVIEWS EXPANDED BEFORE RPC ACCESS =====
     // DressAboubi, RunIntoLobby, and MenuAnimation RPCs access previews[id].
-    // We unpatched moreStrafts' guards, so vanilla code runs — but it will crash
-    // if previews isn't expanded yet. This prefix ensures expansion before access.
+    // Each installed replacement guard expands the array and checks bounds.
     [HarmonyPatch(typeof(ClientInstance), "RpcLogic___DressAboubiObservers_2497120398")]
     static class DressAboubiEnsurePreviewsPatch
     {
-        static void Prefix(int id)
+        static bool Prefix(int id)
         {
-            if (LobbyController.Instance != null)
-                GridLayout.EnsurePreviewsExpanded(LobbyController.Instance);
+            return GridLayout.EnsurePreviewForRpc(id);
         }
     }
 
     [HarmonyPatch(typeof(ClientInstance), "RpcLogic___RunIntoLobby_3316948804")]
     static class RunIntoLobbyEnsurePreviewsPatch
     {
-        static void Prefix(int id)
+        static bool Prefix(int id)
         {
-            if (LobbyController.Instance != null)
-                GridLayout.EnsurePreviewsExpanded(LobbyController.Instance);
+            return GridLayout.EnsurePreviewForRpc(id);
         }
     }
 
     [HarmonyPatch(typeof(ClientInstance), "RpcLogic___MenuAnimationObservers_1692629761")]
     static class MenuAnimationEnsurePreviewsPatch
     {
-        static void Prefix(int id)
+        static bool Prefix(int id)
         {
-            if (LobbyController.Instance != null)
-                GridLayout.EnsurePreviewsExpanded(LobbyController.Instance);
+            return GridLayout.EnsurePreviewForRpc(id);
         }
     }
 
@@ -901,8 +884,9 @@ namespace moreStrafts.UISpawnAddon
     [HarmonyPatch(typeof(LobbyController), "Start")]
     static class LobbyControllerStartPatch
     {
-        static void Postfix()
+        static void Postfix(LobbyController __instance)
         {
+            if (LobbyController.Instance != __instance) return;
             GridLayout.Reset();
             TabScreenScorePatch.Reset();
         }
@@ -915,10 +899,11 @@ namespace moreStrafts.UISpawnAddon
         static bool _vanillaHidden;
         static HashSet<int> _setupItems = new HashSet<int>();
         static Dictionary<int, TextMeshProUGUI> _scoreTexts = new Dictionary<int, TextMeshProUGUI>();
+        static readonly List<KeyValuePair<GameObject, bool>> _hiddenObjects = new List<KeyValuePair<GameObject, bool>>();
 
         static void Postfix(TabScreen __instance)
         {
-            if (PauseManager.Instance == null || PauseManager.Instance.inMainMenu) return;
+            if (PauseManager.Instance == null || PauseManager.Instance.inMainMenu || ScoreManager.Instance == null) return;
 
             // Hide vanilla score row once
             if (!_vanillaHidden)
@@ -936,7 +921,7 @@ namespace moreStrafts.UISpawnAddon
                     {
                         var tmp = parent.GetChild(i).GetComponent<TextMeshProUGUI>();
                         if (tmp != null && tmp.text.ToLower().Contains("score"))
-                            tmp.gameObject.SetActive(false);
+                            HideVanillaScore(tmp);
                     }
                 }
                 _vanillaHidden = true;
@@ -945,8 +930,13 @@ namespace moreStrafts.UISpawnAddon
             // One-time setup per tab item: hide ready text, create score text with initial value
             var lc = LobbyController.Instance;
             if (lc == null) return;
-            var tabItems = Traverse.Create(lc).Field("PlayerListItemsTab").GetValue<List<PlayerListItem>>();
-            if (tabItems == null) return;
+            var tabItems = GridLayout.GetTabItems(lc);
+            foreach (int id in _scoreTexts.Where(pair => pair.Value == null).Select(pair => pair.Key).ToArray())
+            {
+                _scoreTexts.Remove(id);
+                _setupItems.Remove(id);
+            }
+            _hiddenObjects.RemoveAll(pair => pair.Key == null);
 
             foreach (var item in tabItems)
             {
@@ -957,7 +947,7 @@ namespace moreStrafts.UISpawnAddon
 
                 // Hide ready text — score replaces it
                 if (item.PlayerReadyText != null)
-                    item.PlayerReadyText.gameObject.SetActive(false);
+                    HideObject(item.PlayerReadyText.gameObject);
 
                 // Create score text once with current value
                 var go = new GameObject("PlayerScore");
@@ -983,10 +973,10 @@ namespace moreStrafts.UISpawnAddon
         /// </summary>
         public static void UpdateScores()
         {
+            if (ScoreManager.Instance == null) return;
             var lc = LobbyController.Instance;
             if (lc == null) return;
-            var tabItems = Traverse.Create(lc).Field("PlayerListItemsTab").GetValue<List<PlayerListItem>>();
-            if (tabItems == null) return;
+            var tabItems = GridLayout.GetTabItems(lc);
 
             foreach (var item in tabItems)
             {
@@ -1002,11 +992,24 @@ namespace moreStrafts.UISpawnAddon
 
         static void HideVanillaScore(TextMeshProUGUI t)
         {
-            if (t != null) t.gameObject.SetActive(false);
+            if (t != null) HideObject(t.gameObject);
+        }
+
+        static void HideObject(GameObject go)
+        {
+            if (go == null) return;
+            if (!_hiddenObjects.Any(entry => entry.Key == go))
+                _hiddenObjects.Add(new KeyValuePair<GameObject, bool>(go, go.activeSelf));
+            go.SetActive(false);
         }
 
         public static void Reset()
         {
+            foreach (var text in _scoreTexts.Values)
+                if (text != null) UnityEngine.Object.Destroy(text.gameObject);
+            foreach (var entry in _hiddenObjects)
+                if (entry.Key != null) entry.Key.SetActive(entry.Value);
+            _hiddenObjects.Clear();
             _vanillaHidden = false;
             _setupItems.Clear();
             _scoreTexts.Clear();
